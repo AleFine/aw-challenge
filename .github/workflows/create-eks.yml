@@ -1,0 +1,249 @@
+name: Provision EKS Cluster
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/create-eks.yml'
+  workflow_dispatch:  
+    inputs:
+      cluster_name:
+        description: 'Mi EKS cluster'
+        required: true
+        default: 'dev-challenge'
+      action:
+        description: 'Action to perform'
+        required: true
+        default: 'create'
+        type: choice
+        options:
+          - create
+          - delete
+
+env:
+  AWS_REGION: us-east-1
+  CLUSTER_NAME: dev-challenge
+  NODE_TYPE: t3.small
+  NODE_COUNT: 2
+
+jobs:
+  
+  # Job: Create EKS Cluster
+  
+  create_cluster:
+    name: Create EKS Cluster
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'create')
+    
+    permissions:
+      contents: read  
+
+    steps:
+      
+      # Step 1: Checkout Repository
+      
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      
+      # Step 2: Configure AWS Credentials
+      
+      #  Access Keys 
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      # Step 3: Verify AWS Identity
+      
+      - name: Verify AWS caller identity
+        run: aws sts get-caller-identity
+
+      
+      # Step 4: Install eksctl
+      
+      - name: Install eksctl
+        run: |
+          # Download and install eksctl (latest version)
+          ARCH=amd64
+          PLATFORM=$(uname -s)_$ARCH
+          
+          curl -sLO "https://github.com/eksctl-io/eksctl/releases/latest/download/eksctl_$PLATFORM.tar.gz"
+          
+          # Optional: Verify checksum for security
+          curl -sL "https://github.com/eksctl-io/eksctl/releases/latest/download/eksctl_checksums.txt" | grep $PLATFORM | sha256sum --check
+          
+          tar -xzf eksctl_$PLATFORM.tar.gz -C /tmp && rm eksctl_$PLATFORM.tar.gz
+          sudo mv /tmp/eksctl /usr/local/bin
+          
+          # Verify installation
+          eksctl version
+
+      
+      # Step 5: Install kubectl
+      
+      - name: Install kubectl
+        run: |
+          # Get latest stable kubectl version
+          KUBECTL_VERSION=$(curl -L -s https://dl.k8s.io/release/stable.txt)
+          
+          # Download kubectl
+          curl -LO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          
+          # Verify checksum
+          curl -LO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256"
+          echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check
+          
+          # Install
+          sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
+          
+          # Verify installation
+          kubectl version --client
+
+      
+      # Step 6: Check if cluster exists
+      
+      - name: Check if cluster exists
+        id: check_cluster
+        run: |
+          CLUSTER_NAME="${{ github.event.inputs.cluster_name || env.CLUSTER_NAME }}"
+          
+          if eksctl get cluster --name "$CLUSTER_NAME" --region ${{ env.AWS_REGION }} 2>/dev/null; then
+            echo "cluster_exists=true" >> $GITHUB_OUTPUT
+            echo "Cluster '$CLUSTER_NAME' already exists!"
+          else
+            echo "cluster_exists=false" >> $GITHUB_OUTPUT
+            echo "Cluster '$CLUSTER_NAME' does not exist, proceeding with creation..."
+          fi
+
+      
+      # Step 7: Create cluster
+      
+      - name: Create EKS cluster
+        if: steps.check_cluster.outputs.cluster_exists == 'false'
+        run: |
+          CLUSTER_NAME="${{ github.event.inputs.cluster_name || env.CLUSTER_NAME }}"
+          
+          echo "Creating EKS cluster: $CLUSTER_NAME"
+          echo "   Region: ${{ env.AWS_REGION }}"
+          echo "   Node type: ${{ env.NODE_TYPE }}"
+          echo "   Node count: ${{ env.NODE_COUNT }}"
+          echo ""
+          echo "This process takes approximately 10-15 minutes..."
+          
+          eksctl create cluster \
+            --name "$CLUSTER_NAME" \
+            --region ${{ env.AWS_REGION }} \
+            --node-type ${{ env.NODE_TYPE }} \
+            --nodes ${{ env.NODE_COUNT }} \
+            --nodes-min 1 \
+            --nodes-max 3 \
+            --managed \
+            --with-oidc \
+            --tags "Project=EKS-Challenge,Day=1,Environment=dev,ManagedBy=eksctl"
+
+      
+      # Step 8: Update kubeconfig
+      
+      - name: Update kubeconfig
+        run: |
+          CLUSTER_NAME="${{ github.event.inputs.cluster_name || env.CLUSTER_NAME }}"
+          aws eks --region ${{ env.AWS_REGION }} update-kubeconfig --name "$CLUSTER_NAME"
+
+      
+      # Step 9: Verify Cluster
+      
+      - name: Verify cluster and nodes
+        run: |
+          echo "Cluster Information:"
+          kubectl cluster-info
+          
+          echo ""
+          echo "Node Status:"
+          kubectl get nodes -o wide
+          
+          echo ""
+          echo "System Pods:"
+          kubectl get pods -A
+
+      
+      # Step 10: Test Deployment 
+      
+      - name: Run smoke test
+        run: |
+          echo "Running smoke test with nginx pod..."
+          
+          kubectl run test-nginx --image=nginx:alpine --restart=Never --port=80
+          
+          kubectl wait --for=condition=Ready pod/test-nginx --timeout=60s
+          
+          kubectl get pod test-nginx -o wide
+          
+          echo "Cleaning up test pod..."
+          kubectl delete pod test-nginx --wait=false
+          
+          echo "Smoke test completed successfully!"
+
+      # Step 11: Output Cluster 
+      - name: Output cluster details
+        run: |
+          CLUSTER_NAME="${{ github.event.inputs.cluster_name || env.CLUSTER_NAME }}"
+          
+          echo "=============================================="
+          echo "EKS Cluster Created Successfully!"
+          echo "=============================================="
+          echo ""
+          echo "Cluster Name: $CLUSTER_NAME"
+          echo "Region: ${{ env.AWS_REGION }}"
+          echo ""
+          echo "To connect to your cluster locally, run:"
+          echo "  aws eks --region ${{ env.AWS_REGION }} update-kubeconfig --name $CLUSTER_NAME"
+          echo ""
+          echo "  eksctl delete cluster --name $CLUSTER_NAME --region ${{ env.AWS_REGION }}"
+          echo "=============================================="
+
+  # Job: Delete EKS Cluster 
+  delete_cluster:
+    name: Delete EKS Cluster
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'delete'
+    
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install eksctl
+        run: |
+          ARCH=amd64
+          PLATFORM=$(uname -s)_$ARCH
+          curl -sLO "https://github.com/eksctl-io/eksctl/releases/latest/download/eksctl_$PLATFORM.tar.gz"
+          tar -xzf eksctl_$PLATFORM.tar.gz -C /tmp && rm eksctl_$PLATFORM.tar.gz
+          sudo mv /tmp/eksctl /usr/local/bin
+          eksctl version
+
+      - name: Delete EKS cluster
+        run: |
+          CLUSTER_NAME="${{ github.event.inputs.cluster_name }}"
+          
+          echo "Deleting EKS cluster: $CLUSTER_NAME"
+          echo "This process takes approximately 5-10 minutes..."
+          
+          eksctl delete cluster \
+            --name "$CLUSTER_NAME" \
+            --region ${{ env.AWS_REGION }} \
+            --wait
+          
+          echo "Cluster deleted successfully!"
